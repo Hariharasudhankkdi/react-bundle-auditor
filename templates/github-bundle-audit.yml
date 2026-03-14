@@ -1,0 +1,276 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# React Bundle Auditor – GitHub Actions Template
+#
+# Copy this file to YOUR React project at:
+#   .github/workflows/bundle-audit.yml
+#
+# Required GitHub Secrets (Settings → Secrets and variables → Actions):
+#   OPENAI_API_KEY        – OpenAI API key for AI-powered suggestions
+#   SLACK_WEBHOOK_URL     – Slack Incoming Webhook URL to post results
+#
+# Required GitHub Variables (Settings → Secrets and variables → Actions → Variables):
+#   AUDITOR_REPO_URL      – Full HTTPS URL of your react-bundle-auditor repo
+#                           e.g. https://github.com/YOUR_USERNAME/react-bundle-auditor.git
+#
+# Optional Variables:
+#   BUILD_COMMAND         – Override the build command (default: npm run build)
+#   NODE_VERSION          – Node.js version (default: 20)
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: Bundle Audit on Tag
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  bundle-audit:
+    name: Build → Analyze → Report
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. Checkout the React project being tagged ──────────────────────────
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ vars.NODE_VERSION || '20' }}
+          cache: 'npm'
+
+      # ── 2. Install & build the React project ─────────────────────────────────
+      - name: Install project dependencies
+        run: npm install
+
+      - name: Build production bundle
+        run: ${{ vars.BUILD_COMMAND || 'npm run build' }}
+        env:
+          CI: 'false'
+          NODE_ENV: production
+
+      # ── 3. Clone and start the react-bundle-auditor ──────────────────────────
+      - name: Clone react-bundle-auditor
+        run: |
+          git clone --depth=1 "${{ vars.AUDITOR_REPO_URL }}" /tmp/auditor
+          echo "Auditor cloned to /tmp/auditor"
+
+      - name: Install auditor dependencies
+        run: npm install
+        working-directory: /tmp/auditor
+
+      - name: Start analysis server
+        working-directory: /tmp/auditor
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          PORT: 4000
+        run: |
+          ./node_modules/.bin/tsx server/src/index.ts &
+          echo "AUDITOR_PID=$!" >> $GITHUB_ENV
+
+      - name: Wait for server to be ready
+        run: |
+          echo "Waiting for analysis server..."
+          for i in $(seq 1 40); do
+            if curl -sf http://localhost:4000/api/health > /dev/null 2>&1; then
+              echo "Server ready after ${i}s"; break
+            fi
+            sleep 1
+          done
+          curl -sf http://localhost:4000/api/health || (echo "Server did not start in time" && exit 1)
+
+      # ── 4. Package the project (including the build output) and submit ───────
+      - name: Package project for analysis
+        run: |
+          zip -r /tmp/project.zip . \
+            -x "*/node_modules/*" \
+            -x "*/.git/*" \
+            -x "*.log"
+          echo "Package size: $(du -sh /tmp/project.zip | cut -f1)"
+
+      - name: Submit to analysis server
+        id: submit
+        run: |
+          RESPONSE=$(curl -sf -X POST http://localhost:4000/api/analyze/upload \
+            -F "project=@/tmp/project.zip" \
+            -F "runBuild=false")
+          echo "Response: $RESPONSE"
+          JOB_ID=$(echo "$RESPONSE" | jq -r '.jobId')
+          if [ -z "$JOB_ID" ] || [ "$JOB_ID" = "null" ]; then
+            echo "ERROR: No job ID returned"; exit 1
+          fi
+          echo "job_id=$JOB_ID" >> "$GITHUB_OUTPUT"
+          echo "Submitted as job: $JOB_ID"
+
+      # ── 5. Wait for analysis ─────────────────────────────────────────────────
+      - name: Wait for analysis to complete
+        run: |
+          JOB_ID="${{ steps.submit.outputs.job_id }}"
+          echo "Polling job: $JOB_ID"
+          for i in $(seq 1 80); do
+            RESP=$(curl -sf "http://localhost:4000/api/analyze/status/$JOB_ID")
+            STATUS=$(echo "$RESP" | jq -r '.status')
+            echo "  [${i}] $STATUS"
+            case "$STATUS" in
+              complete) echo "Done!"; break ;;
+              error)
+                ERR=$(echo "$RESP" | jq -r '.error // "unknown"')
+                echo "Analysis failed: $ERR"; exit 1 ;;
+            esac
+            sleep 3
+          done
+
+      # ── 6. Download reports ──────────────────────────────────────────────────
+      - name: Download bundle reports
+        run: |
+          JOB_ID="${{ steps.submit.outputs.job_id }}"
+          curl -sf "http://localhost:4000/api/reports/$JOB_ID/json" -o bundle-report.json
+          curl -sf "http://localhost:4000/api/reports/$JOB_ID/html" -o bundle-report.html
+          ls -lh bundle-report.*
+
+      # ── 7. Post results to Slack ─────────────────────────────────────────────
+      - name: Post results to Slack
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          SCORE=$(jq '.healthScore' bundle-report.json)
+          PROJECT=$(jq -r '.projectName' bundle-report.json)
+          TYPE=$(jq -r '.projectType' bundle-report.json | tr '[:lower:]' '[:upper:]')
+          TAG="${{ github.ref_name }}"
+          REPO="${{ github.repository }}"
+          TOTAL_KB=$(jq '(.bundleStats.totalSize / 1024) | floor' bundle-report.json)
+          JS_KB=$(jq '(.bundleStats.jsSize / 1024) | floor' bundle-report.json)
+          CSS_KB=$(jq '(.bundleStats.cssSize / 1024) | floor' bundle-report.json)
+          CHUNKS=$(jq '.bundleStats.chunks | length' bundle-report.json)
+          SUGGESTIONS=$(jq '.suggestions | length' bundle-report.json)
+
+          if   [ "$SCORE" -ge 80 ]; then GRADE=":white_check_mark: Excellent"; COLOR="#22c55e"
+          elif [ "$SCORE" -ge 60 ]; then GRADE=":large_yellow_circle: Good"; COLOR="#eab308"
+          elif [ "$SCORE" -ge 40 ]; then GRADE=":large_orange_circle: Needs Work"; COLOR="#f97316"
+          else GRADE=":red_circle: Critical"; COLOR="#ef4444"
+          fi
+
+          TOP_SUGGESTIONS=$(jq -r '
+            .suggestions[:4][] |
+            "• [" + (.impact | ascii_upcase) + "] " + .title +
+            if .estimatedSavings > 0 then " (" + ((.estimatedSavings / 1024) | floor | tostring) + "KB savings)" else "" end
+          ' bundle-report.json)
+
+          BD_BUNDLE=$(jq '.healthBreakdown.bundleSize' bundle-report.json)
+          BD_DUP=$(jq '.healthBreakdown.duplicates' bundle-report.json)
+          BD_TREE=$(jq '.healthBreakdown.treeShaking' bundle-report.json)
+          BD_SPLIT=$(jq '.healthBreakdown.codeSplitting' bundle-report.json)
+
+          RELEASE_URL="https://github.com/${REPO}/releases/tag/${TAG}"
+
+          PAYLOAD=$(jq -n \
+            --arg color "$COLOR" \
+            --arg project "$PROJECT" \
+            --arg tag "$TAG" \
+            --arg type "$TYPE" \
+            --arg grade "$GRADE" \
+            --arg score "$SCORE" \
+            --arg total "$TOTAL_KB" \
+            --arg js "$JS_KB" \
+            --arg css "$CSS_KB" \
+            --arg chunks "$CHUNKS" \
+            --arg suggestions_count "$SUGGESTIONS" \
+            --arg suggestions "$TOP_SUGGESTIONS" \
+            --arg bd_bundle "$BD_BUNDLE" \
+            --arg bd_dup "$BD_DUP" \
+            --arg bd_tree "$BD_TREE" \
+            --arg bd_split "$BD_SPLIT" \
+            --arg release_url "$RELEASE_URL" \
+            '{
+              "attachments": [{
+                "color": $color,
+                "blocks": [
+                  {
+                    "type": "header",
+                    "text": { "type": "plain_text", "text": ("⚡ Bundle Audit — " + $project + " " + $tag) }
+                  },
+                  {
+                    "type": "section",
+                    "fields": [
+                      { "type": "mrkdwn", "text": ("*Health Score*\n" + $score + "/100  " + $grade) },
+                      { "type": "mrkdwn", "text": ("*Project Type*\n" + $type) },
+                      { "type": "mrkdwn", "text": ("*Total Bundle*\n" + $total + " KB") },
+                      { "type": "mrkdwn", "text": ("*JavaScript*\n" + $js + " KB") },
+                      { "type": "mrkdwn", "text": ("*CSS*\n" + $css + " KB") },
+                      { "type": "mrkdwn", "text": ("*Chunks*\n" + $chunks) }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "fields": [
+                      { "type": "mrkdwn", "text": ("*Score Breakdown*\nBundle Size: " + $bd_bundle + "/25\nNo Duplicates: " + $bd_dup + "/25\nTree Shaking: " + $bd_tree + "/25\nCode Splitting: " + $bd_split + "/25") },
+                      { "type": "mrkdwn", "text": ("*Top Suggestions (" + $suggestions_count + " total)*\n" + $suggestions) }
+                    ]
+                  },
+                  {
+                    "type": "actions",
+                    "elements": [{
+                      "type": "button",
+                      "text": { "type": "plain_text", "text": "View Full Report" },
+                      "url": $release_url,
+                      "style": "primary"
+                    }]
+                  }
+                ]
+              }]
+            }')
+
+          curl -sf -X POST "$SLACK_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD"
+          echo "Slack notification sent!"
+
+      # ── 8. Write GitHub job summary ──────────────────────────────────────────
+      - name: Write job summary
+        run: |
+          SCORE=$(jq '.healthScore' bundle-report.json)
+          PROJECT=$(jq -r '.projectName' bundle-report.json)
+          TOTAL_KB=$(jq '(.bundleStats.totalSize / 1024) | floor' bundle-report.json)
+          JS_KB=$(jq '(.bundleStats.jsSize / 1024) | floor' bundle-report.json)
+          CSS_KB=$(jq '(.bundleStats.cssSize / 1024) | floor' bundle-report.json)
+          SUGGESTIONS=$(jq '.suggestions | length' bundle-report.json)
+          {
+            echo "## ⚡ Bundle Audit — $PROJECT ${{ github.ref_name }}"
+            echo "### Health Score: $SCORE / 100"
+            echo "| Metric | Value |"
+            echo "|--------|-------|"
+            echo "| Total Bundle | ${TOTAL_KB} KB |"
+            echo "| JavaScript | ${JS_KB} KB |"
+            echo "| CSS | ${CSS_KB} KB |"
+            echo "| Suggestions | $SUGGESTIONS |"
+            echo ""
+            echo "### Score Breakdown"
+            echo "| Dimension | Score |"
+            echo "|-----------|-------|"
+            jq -r '.healthBreakdown | to_entries[] | "| \(.key) | \(.value) / 25 |"' bundle-report.json
+            echo ""
+            echo "### AI Suggestions"
+            jq -r '.suggestions[] | "- **[\(.impact | ascii_upcase)]** \(.title)"' bundle-report.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── 9. Upload reports as workflow artifacts ──────────────────────────────
+      - name: Upload reports as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-report-${{ github.ref_name }}
+          path: |
+            bundle-report.json
+            bundle-report.html
+          retention-days: 90
+
+      # ── 10. Attach reports to the GitHub Release ─────────────────────────────
+      - name: Attach to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            bundle-report.json
+            bundle-report.html

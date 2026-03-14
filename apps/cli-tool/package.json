@@ -1,0 +1,31 @@
+{
+  "name": "react-bundle-audit",
+  "version": "1.0.0",
+  "description": "CLI tool for React bundle analysis",
+  "bin": {
+    "react-bundle-audit": "./dist/index.js"
+  },
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "build": "tsc",
+    "start": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "commander": "^12.0.0",
+    "chalk": "^4.1.2",
+    "ora": "^5.4.1",
+    "boxen": "^5.1.2",
+    "axios": "^1.6.2",
+    "fs-extra": "^11.2.0",
+    "unzipper": "^0.10.14",
+    "simple-git": "^3.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "@types/fs-extra": "^11.0.4",
+    "@types/unzipper": "^0.10.9",
+    "@types/boxen": "^3.0.1",
+    "typescript": "^5.3.2",
+    "tsx": "^4.6.2"
+  }
+}

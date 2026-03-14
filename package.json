@@ -1,0 +1,19 @@
+{
+  "name": "react-bundle-auditor",
+  "private": true,
+  "workspaces": [
+    "server",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently \"npm run dev --workspace=server\" \"npm run dev --workspace=apps/web-dashboard\" --names \"server,web\" --prefix-colors \"cyan,magenta\"",
+    "dev:server": "npm run dev --workspace=server",
+    "dev:web": "npm run dev --workspace=apps/web-dashboard",
+    "build": "npm run build --workspace=apps/web-dashboard && npm run build --workspace=server",
+    "install:all": "npm install",
+    "cli": "npm run start --workspace=apps/cli-tool --"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}

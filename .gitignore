@@ -1,0 +1,14 @@
+node_modules/
+dist/
+build/
+.next/
+*.local
+.env
+.env.*
+!.env.example
+uploads/
+temp/
+*.log
+.DS_Store
+coverage/
+.nyc_output/

@@ -1,0 +1,225 @@
+name: Bundle Audit on Tag Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  bundle-audit:
+    name: Analyze Bundle & Publish Report
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install all workspace dependencies
+        run: npm install
+
+      - name: Build web dashboard
+        run: npm run build --workspace=apps/web-dashboard
+
+      - name: Start analysis server in background
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          ./node_modules/.bin/tsx server/src/index.ts &
+          echo "SERVER_PID=$!" >> $GITHUB_ENV
+
+      - name: Wait for server to be ready (up to 30s)
+        run: |
+          echo "Waiting for analysis server on port 4000..."
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:4000/api/health > /dev/null 2>&1; then
+              echo "Server is ready after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://localhost:4000/api/health || (echo "Server failed to start" && exit 1)
+
+      - name: Package web dashboard build for analysis
+        run: |
+          zip -r /tmp/dashboard.zip apps/web-dashboard/ \
+            -x "*/node_modules/*" \
+            -x "*/.git/*"
+
+      - name: Submit build to analysis server
+        id: submit
+        run: |
+          RESPONSE=$(curl -sf -X POST http://localhost:4000/api/analyze/upload \
+            -F "project=@/tmp/dashboard.zip" \
+            -F "runBuild=false")
+          echo "Server response: $RESPONSE"
+          JOB_ID=$(echo "$RESPONSE" | jq -r '.jobId')
+          if [ -z "$JOB_ID" ] || [ "$JOB_ID" = "null" ]; then
+            echo "Failed to get job ID from server"
+            exit 1
+          fi
+          echo "job_id=$JOB_ID" >> "$GITHUB_OUTPUT"
+          echo "Submitted job: $JOB_ID"
+
+      - name: Wait for analysis to complete (up to 3 min)
+        run: |
+          JOB_ID="${{ steps.submit.outputs.job_id }}"
+          echo "Polling analysis job: $JOB_ID"
+          for i in $(seq 1 60); do
+            RESPONSE=$(curl -sf "http://localhost:4000/api/analyze/status/$JOB_ID")
+            STATUS=$(echo "$RESPONSE" | jq -r '.status')
+            echo "  [${i}/60] status: $STATUS"
+            case "$STATUS" in
+              complete) echo "Analysis complete!"; break ;;
+              error)
+                ERR=$(echo "$RESPONSE" | jq -r '.error // "unknown error"')
+                echo "Analysis failed: $ERR"; exit 1 ;;
+            esac
+            sleep 3
+          done
+
+      - name: Download JSON and HTML reports
+        run: |
+          JOB_ID="${{ steps.submit.outputs.job_id }}"
+          curl -sf "http://localhost:4000/api/reports/$JOB_ID/json" -o bundle-report.json
+          curl -sf "http://localhost:4000/api/reports/$JOB_ID/html" -o bundle-report.html
+          echo "Reports ready:"
+          ls -lh bundle-report.*
+
+      - name: Post results to Slack
+        if: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GITEA_SERVER_URL: ${{ vars.GITEA_SERVER_URL }}
+        run: |
+          SCORE=$(jq '.healthScore' bundle-report.json)
+          PROJECT=$(jq -r '.projectName' bundle-report.json)
+          TAG="${{ github.ref_name }}"
+          REPO="${{ github.repository }}"
+          TOTAL_KB=$(jq '(.bundleStats.totalSize / 1024) | floor' bundle-report.json)
+          JS_KB=$(jq '(.bundleStats.jsSize / 1024) | floor' bundle-report.json)
+          CSS_KB=$(jq '(.bundleStats.cssSize / 1024) | floor' bundle-report.json)
+          SUGGESTIONS=$(jq '.suggestions | length' bundle-report.json)
+
+          if   [ "$SCORE" -ge 80 ]; then GRADE=":white_check_mark: Excellent"; COLOR="#22c55e"
+          elif [ "$SCORE" -ge 60 ]; then GRADE=":large_yellow_circle: Good"; COLOR="#eab308"
+          elif [ "$SCORE" -ge 40 ]; then GRADE=":large_orange_circle: Needs Work"; COLOR="#f97316"
+          else GRADE=":red_circle: Critical"; COLOR="#ef4444"
+          fi
+
+          TOP_SUGGESTIONS=$(jq -r '
+            .suggestions[:4][] |
+            "• [" + (.impact | ascii_upcase) + "] " + .title +
+            if .estimatedSavings > 0 then " (" + ((.estimatedSavings / 1024) | floor | tostring) + "KB savings)" else "" end
+          ' bundle-report.json)
+
+          BD_BUNDLE=$(jq '.healthBreakdown.bundleSize' bundle-report.json)
+          BD_DUP=$(jq '.healthBreakdown.duplicates' bundle-report.json)
+          BD_TREE=$(jq '.healthBreakdown.treeShaking' bundle-report.json)
+          BD_SPLIT=$(jq '.healthBreakdown.codeSplitting' bundle-report.json)
+
+          PAYLOAD=$(jq -n \
+            --arg color "$COLOR" \
+            --arg project "$PROJECT" \
+            --arg tag "$TAG" \
+            --arg grade "$GRADE" \
+            --arg score "$SCORE" \
+            --arg total "$TOTAL_KB" \
+            --arg js "$JS_KB" \
+            --arg css "$CSS_KB" \
+            --arg suggestions_count "$SUGGESTIONS" \
+            --arg suggestions "$TOP_SUGGESTIONS" \
+            --arg bd_bundle "$BD_BUNDLE" \
+            --arg bd_dup "$BD_DUP" \
+            --arg bd_tree "$BD_TREE" \
+            --arg bd_split "$BD_SPLIT" \
+            --arg release_url "${GITEA_SERVER_URL}/${REPO}/releases/tag/${TAG}" \
+            '{
+              "attachments": [{
+                "color": $color,
+                "blocks": [
+                  { "type": "header", "text": { "type": "plain_text", "text": ("⚡ Bundle Audit — " + $project + " " + $tag) } },
+                  {
+                    "type": "section",
+                    "fields": [
+                      { "type": "mrkdwn", "text": ("*Health Score*\n" + $score + "/100  " + $grade) },
+                      { "type": "mrkdwn", "text": ("*Total Bundle*\n" + $total + " KB") },
+                      { "type": "mrkdwn", "text": ("*JavaScript*\n" + $js + " KB") },
+                      { "type": "mrkdwn", "text": ("*CSS*\n" + $css + " KB") }
+                    ]
+                  },
+                  {
+                    "type": "section",
+                    "fields": [
+                      { "type": "mrkdwn", "text": ("*Score Breakdown*\nBundle Size: " + $bd_bundle + "/25\nDuplicates: " + $bd_dup + "/25\nTree Shaking: " + $bd_tree + "/25\nCode Splitting: " + $bd_split + "/25") },
+                      { "type": "mrkdwn", "text": ("*Top Suggestions (" + $suggestions_count + " total)*\n" + $suggestions) }
+                    ]
+                  },
+                  { "type": "actions", "elements": [{ "type": "button", "text": { "type": "plain_text", "text": "View Full Report" }, "url": $release_url, "style": "primary" }] }
+                ]
+              }]
+            }')
+
+          curl -sf -X POST "$SLACK_WEBHOOK_URL" -H "Content-Type: application/json" -d "$PAYLOAD"
+          echo "Slack notification sent!"
+
+      - name: Upload reports as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-report-${{ github.ref_name }}
+          path: |
+            bundle-report.json
+            bundle-report.html
+          retention-days: 90
+
+      # ── Gitea Release: fetch existing release created from the tag, then upload assets ──
+      - name: Attach reports to Gitea Release
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          # Set GITEA_SERVER_URL as a repository variable, e.g. https://gitea.example.com
+          GITEA_SERVER_URL: ${{ vars.GITEA_SERVER_URL }}
+        run: |
+          REPO="${{ github.repository }}"
+          TAG="${{ github.ref_name }}"
+
+          # Gitea auto-creates a release draft when a tag is pushed.
+          # Fetch that release to get its ID.
+          RELEASE=$(curl -sf \
+            -H "Authorization: token $GITEA_TOKEN" \
+            "$GITEA_SERVER_URL/api/v1/repos/$REPO/releases/tags/$TAG")
+
+          RELEASE_ID=$(echo "$RELEASE" | jq -r '.id')
+
+          # If not found yet (race condition), create it.
+          if [ -z "$RELEASE_ID" ] || [ "$RELEASE_ID" = "null" ]; then
+            echo "Release not found, creating..."
+            RELEASE=$(curl -sf -X POST \
+              -H "Authorization: token $GITEA_TOKEN" \
+              -H "Content-Type: application/json" \
+              "$GITEA_SERVER_URL/api/v1/repos/$REPO/releases" \
+              -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"draft\":false,\"prerelease\":false}")
+            RELEASE_ID=$(echo "$RELEASE" | jq -r '.id')
+          fi
+
+          echo "Uploading to release ID: $RELEASE_ID"
+
+          # Upload JSON report
+          curl -sf -X POST \
+            -H "Authorization: token $GITEA_TOKEN" \
+            -H "Content-Type: application/octet-stream" \
+            "$GITEA_SERVER_URL/api/v1/repos/$REPO/releases/$RELEASE_ID/assets?name=bundle-report.json" \
+            --data-binary @bundle-report.json
+
+          # Upload HTML report
+          curl -sf -X POST \
+            -H "Authorization: token $GITEA_TOKEN" \
+            -H "Content-Type: application/octet-stream" \
+            "$GITEA_SERVER_URL/api/v1/repos/$REPO/releases/$RELEASE_ID/assets?name=bundle-report.html" \
+            --data-binary @bundle-report.html
+
+          echo "Reports uploaded to Gitea release $TAG"
